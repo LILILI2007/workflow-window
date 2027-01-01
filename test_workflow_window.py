@@ -53,6 +53,16 @@ class Rules(unittest.TestCase):
             with self.assertRaises(ValueError, msg=value):
                 parse(value)
 
+    def test_push_selection(self):
+        raw = b"on: {push: {paths: [src]}, pull_request: {paths-ignore: [lib]}}"
+        self.assertEqual(read_filter(raw, push=True)[0], "paths")
+        self.assertEqual(read_filter(raw)[0], "paths-ignore")
+        for key in ("tags", "tags-ignore"):
+            raw = ("on: {push: {" + key + ": [v], paths: [src]}}").encode()
+            self.assertIsNone(read_filter(raw, push=True))
+            self.assertIsNotNone(read_filter(raw.replace(b"paths:", b"branches: [main], paths:"),
+                                             push=True))
+
     def test_irrelevant(self):
         for value in (b"on: pull_request", b"on: [pull_request, push]",
                       b"on: {pull_request: null}", b"on: {push: {paths: [a]}}"):
@@ -113,6 +123,20 @@ class Repository(unittest.TestCase):
         self.assertIn(b"COVERED", result.stdout)
         self.assertEqual(self.cli("--limit", "0").returncode, 2)
         self.assertEqual(self.cli("bad-ref").returncode, 2)
+
+    def test_push(self):
+        self.file.write_text("on: {push: {paths: ['*.py']}}\n")
+        self.commit()
+        cmd = [sys.executable, "-B", Path(__file__).with_name("workflow_window.py"),
+               "-C", self.root, "HEAD~2", "--push", "--json", "--limit", "2"]
+        result = subprocess.run(cmd, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        row = json.loads(result.stdout)
+        self.assertEqual(row["commits"], 2)
+        self.assertFalse(row["bypass"])
+        self.assertTrue(row["filters"][0]["risk"])
+        self.assertEqual(self.cli("--push").returncode, 2)
+        self.assertEqual(self.cli().returncode, 0)
 
     def test_partial(self):
         self.file.write_text("on: {pull_request: {paths: ['*.py']}}\n")

@@ -1,4 +1,4 @@
-"""Check whether a pull request path filter could miss all matches."""
+"""Check whether a pull request or push path filter could miss all matches."""
 import argparse
 from fnmatch import fnmatchcase
 import json
@@ -19,7 +19,7 @@ class WorkflowLoader(yaml.BaseLoader):
         return mapping
 
 
-def read_filter(raw):
+def read_filter(raw, *, push=False):
     try:
         doc = yaml.load(raw.decode("utf-8-sig"), Loader=WorkflowLoader)
     except (UnicodeError, yaml.YAMLError, RecursionError) as exc:
@@ -29,11 +29,15 @@ def read_filter(raw):
     triggers = doc["on"]
     if not isinstance(triggers, dict):
         return None
-    event = triggers.get("pull_request")
+    trigger = "push" if push else "pull_request"
+    event = triggers.get(trigger)
     if event in (None, "", "null", "~"):
         return None
     if not isinstance(event, dict):
-        raise ValueError("invalid pull_request trigger")
+        raise ValueError(f"invalid {trigger} trigger")
+    if push and ("tags" in event or "tags-ignore" in event):
+        if "branches" not in event and "branches-ignore" not in event:
+            return None
     keys = [k for k in ("paths", "paths-ignore") if k in event]
     if not keys:
         return None
@@ -93,7 +97,7 @@ def assess(spec, paths, limit):
                 minimum_visible=max(0, count - max(0, len(paths) - limit)))
 
 
-def scan(repo, base, head, limit):
+def scan(repo, base, head, limit, *, push=False):
     def git(*args):
         proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
                               env=dict(os.environ, GIT_NO_LAZY_FETCH="1",
@@ -107,10 +111,21 @@ def scan(repo, base, head, limit):
                    ref + "^{commit}").strip().decode("ascii")
 
     base, head = commit(base), commit(head)
+    if push and git("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise ValueError("push check requires a complete history")
     bases = git("merge-base", "--all", base, head).splitlines()
     if len(bases) != 1:
         raise ValueError("expected one merge base")
     start = bases[0].decode("ascii")
+    extra = {}
+    if push:
+        if start != base:
+            raise ValueError("push check requires a fast-forward from the previous branch tip")
+        commits = int(git("rev-list", "--count", base + ".." + head, "--"))
+        extra = dict(event="push", commits=commits, bypass=commits > 1000)
+        if extra["bypass"]:
+            return dict(merge_base=start, head=head, changed=None, limit=limit,
+                        filters=[], errors=[], **extra)
     raw = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames",
               "--no-relative", "--name-only", "-z", start, head, "--")
     paths = raw.decode("utf8").split("\0")[:-1]
@@ -126,34 +141,39 @@ def scan(repo, base, head, limit):
         try:
             if mode not in (b"100644", b"100755"):
                 raise ValueError("expected regular workflow file")
-            spec = read_filter(git("cat-file", "blob", oid.decode("ascii")))
+            spec = read_filter(git("cat-file", "blob", oid.decode("ascii")), push=push)
             if spec:
                 rows.append(dict(workflow=file, **assess(spec, paths, limit)))
         except ValueError as exc:
             errors.append(dict(workflow=file, error=str(exc)))
     return dict(merge_base=start, head=head, changed=len(paths), limit=limit,
-                filters=rows, errors=errors)
+                filters=rows, errors=errors, **extra)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", help="local ref for the PR target branch")
-    parser.add_argument("head", nargs="?", default="HEAD", help="PR tip (default HEAD)")
+    parser.add_argument("base", help="PR target ref or previous branch tip for --push")
+    parser.add_argument("head", nargs="?", default="HEAD", help="new tip (default HEAD)")
     parser.add_argument("-C", default=".", metavar="REPO", help="repository root")
     parser.add_argument("--limit", type=int, default=3000, help="file window (default 3000)")
+    parser.add_argument("--push", action="store_true",
+                        help="check a fast-forward push to an existing branch")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("limit must be positive")
     try:
-        report = scan(args.C, args.base, args.head, args.limit)
+        report = scan(args.C, args.base, args.head, args.limit, push=args.push)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"Cannot inspect diff: {exc}\n")
     if args.json:
         print(json.dumps(report, indent=2))
+    elif report.get("bypass"):
+        print(f"BYPASS push of {report['commits']} commits exceeds the 1000-commit threshold")
     else:
+        event = "push" if args.push else "PR"
         print(f"{report['changed']} changed paths, window {args.limit}, "
-              f"{len(report['filters'])} PR filters")
+              f"{len(report['filters'])} {event} filters")
         for row in report["filters"]:
             label = "RISK" if row["risk"] else ("COVERED" if row["matching"] else "NO MATCH")
             print(label, ascii(row["workflow"]), row["filter"],

@@ -23,6 +23,26 @@ Both refs must exist locally with enough history to find a unique merge
 base. The second ref defaults to HEAD. Use a complete clone with current
 refs. Uncommitted changes are ignored. No GitHub token is needed.
 
+## Check a push to an existing branch
+
+Before a fast-forward push, use the previous remote tip as the first ref
+and the proposed tip as the second. Refresh the remote-tracking ref first.
+
+```sh
+python workflow_window.py -C /path/to/repo --push origin/main HEAD
+```
+
+This selects `on.push` filters at the new tip and compares the two endpoints.
+Tag-only triggers are skipped. Confirm that any branch rules include your
+branch. New branches, force pushes, tags and shallow clones are outside this
+mode. The tool checks ancestry but cannot confirm that the supplied base
+is the real remote tip.
+
+Push JSON adds `event`, `commits` and `bypass`. Above 1,000 commits,
+GitHub bypasses path filtering. The tool prints BYPASS and exits 0,
+skipping the diff and workflow scan (`changed` is null and `filters` is empty).
+Other trigger conditions still apply.
+
 ## Read the results
 
 Suppose the PR adds one file under `app/` and 3,000 under `docs/`.
@@ -70,7 +90,7 @@ workflow filenames in JSON, but omit the individual changed paths.
   tip and compares that tip to its merge base with the target branch.
   No checkout, workflow execution or API calls. Use trusted local Git
   configuration and review untrusted inputs before processing.
-* Evaluates explicit lists under `on.pull_request.paths` or `paths-ignore`.
+* Evaluates explicit lists of `paths` or `paths-ignore` under the selected event.
   Supports literal segments, case-sensitive `*` within a segment, whole
   `**` segments and ordered leading `!` exclusions for `paths`. Later matches
   override earlier ones. A trailing `/**` matches descendants.
@@ -79,7 +99,7 @@ workflow filenames in JSON, but omit the individual changed paths.
   are rejected. Use valid workflow YAML and UTF-8 paths.
 * Renames count as deletion plus addition. GitHub may detect renames,
   use a different diff or bypass filters after a timeout. Branch filters,
-  activity types, job conditions, push events and workflow validity are
+  activity types, job conditions, new branch pushes and workflow validity are
   outside scope. The result describes exposure to truncation only.
   Confirm actual runs on GitHub.
 
