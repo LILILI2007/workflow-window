@@ -47,6 +47,34 @@ See `errors` for files that could not be evaluated. This checks only
 the path condition. It cannot discover required job names, query
 branch protection or guarantee that a check will report a result.
 
+## Check workflows used by a merge queue
+
+A green PR does not guarantee the same checks will start when queued.
+[GitHub documents the separate merge_group trigger](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group).
+For workflows expected to respond to that event, check their configuration
+at the proposed tip before merging.
+
+```sh
+python workflow_window.py -C /path/to/repo main topic --require-queue .github/workflows/tests.yml
+```
+
+Repeat `--require-queue` for each expected file. You can also use
+`--require-pr` for the same or different files. The usual PR diff scan still
+runs. Push mode is separate. Read the QUEUE lines or JSON `required_queue` map.
+
+* `missing` means no merge_group trigger. `excluded` means an explicit
+  activity list omits checks_requested. Both cause exit 1.
+* `present` means the trigger includes checks_requested explicitly or by
+  default. `branch-review` means it also has branch filters. Check those
+  against the queue target yourself. Neither status alone changes the exit code.
+* A missing file or malformed activity list is an error (exit 2).
+
+For a workflow intended for both events, one possible trigger is
+`on: [pull_request, merge_group]`. Preserve any existing trigger settings
+and review job conditions and permissions before changing a workflow.
+This checks event declarations only. It cannot tell whether a queue is
+enabled or whether a particular job will run successfully.
+
 ## Check a push to an existing branch
 
 Before a fast-forward push, use the previous remote tip as the first ref
@@ -102,8 +130,8 @@ The tool considers every possible ordering without guessing the server's order.
 * **NO MATCH** means the entire local diff has zero qualifying paths.
 * **UNKNOWN** means that workflow could not be evaluated. Review it manually.
 
-Exit 0 means no window risk or required path miss was found.
-Exit 1 indicates a risk or a required workflow with no matches. Exit 2 takes priority for errors and unsupported
+Exit 0 means no window risk, required path miss or queue trigger gap was found.
+Exit 1 indicates at least one of these findings. Exit 2 takes priority for errors and unsupported
 patterns. With `--json`, check `filters` and `errors` for partial results.
 Fatal Git and usage errors go to stderr. Reports include commit IDs and
 workflow filenames in JSON, but omit the individual changed paths.

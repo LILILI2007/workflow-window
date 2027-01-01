@@ -19,14 +19,46 @@ class WorkflowLoader(yaml.BaseLoader):
         return mapping
 
 
-def read_filter(raw, *, push=False, required=False):
+def load_triggers(raw):
     try:
         doc = yaml.load(raw.decode("utf-8-sig"), Loader=WorkflowLoader)
     except (UnicodeError, yaml.YAMLError, RecursionError) as exc:
         raise ValueError("cannot parse workflow YAML") from exc
     if not isinstance(doc, dict) or "on" not in doc:
         raise ValueError("missing workflow triggers")
-    triggers = doc["on"]
+    return doc["on"]
+
+
+def queue_status(triggers):
+    if isinstance(triggers, str):
+        return "present" if triggers == "merge_group" else "missing"
+    if isinstance(triggers, list):
+        return "present" if "merge_group" in triggers else "missing"
+    if not isinstance(triggers, dict):
+        raise ValueError("invalid workflow triggers")
+    if "merge_group" not in triggers:
+        return "missing"
+    event = triggers["merge_group"]
+    if event in ("", "null", "~"):
+        return "present"
+    if not isinstance(event, dict):
+        raise ValueError("invalid merge_group trigger")
+    if "types" in event:
+        kinds = event["types"]
+        if not isinstance(kinds, list) or not all(isinstance(k, str) for k in kinds):
+            raise ValueError("expected merge_group activity list")
+        if "checks_requested" not in kinds:
+            return "excluded"
+    if "branches" in event or "branches-ignore" in event:
+        return "branch-review"
+    return "present"
+
+
+def read_filter(raw, *, push=False, required=False):
+    return path_filter(load_triggers(raw), push=push, required=required)
+
+
+def path_filter(triggers, *, push=False, required=False):
     if required:
         if isinstance(triggers, str):
             present = triggers == "pull_request"
@@ -106,10 +138,12 @@ def assess(spec, paths, limit):
                 minimum_visible=max(0, count - max(0, len(paths) - limit)))
 
 
-def scan(repo, base, head, limit, *, push=False, required=()):
+def scan(repo, base, head, limit, *, push=False, required=(), queue=()):
+    if queue and push:
+        raise ValueError("--require-queue cannot be used with --push")
     if required and push:
         raise ValueError("--require-pr cannot be used with --push")
-    pending = set(required)
+    pending = set(required) | set(queue)
 
     def git(*args):
         proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
@@ -131,6 +165,8 @@ def scan(repo, base, head, limit, *, push=False, required=()):
         raise ValueError("expected one merge base")
     start = bases[0].decode("ascii")
     extra = {}
+    if queue:
+        extra["required_queue"] = {}
     if required:
         extra["required_pr"] = {}
     if push:
@@ -152,14 +188,16 @@ def scan(repo, base, head, limit, *, push=False, required=()):
         if not name.endswith((b".yaml", b".yml")):
             continue
         file = name.decode("utf8")
-        watched = file in pending
+        watched = file in required
         pending.discard(file)
         mode, _, oid = meta.split()
         try:
             if mode not in (b"100644", b"100755"):
                 raise ValueError("expected regular workflow file")
-            spec = read_filter(git("cat-file", "blob", oid.decode("ascii")),
-                               push=push, required=watched)
+            triggers = load_triggers(git("cat-file", "blob", oid.decode("ascii")))
+            if file in queue:
+                extra["required_queue"][file] = queue_status(triggers)
+            spec = path_filter(triggers, push=push, required=watched)
             status = "unfiltered"
             if spec:
                 row = dict(workflow=file, **assess(spec, paths, limit))
@@ -188,13 +226,15 @@ def main():
                         help="check a fast-forward push to an existing branch")
     parser.add_argument("--require-pr", action="append", default=[], metavar="FILE",
                         help="also fail on zero PR matches for this workflow path (repeatable)")
+    parser.add_argument("--require-queue", action="append", default=[], metavar="FILE",
+                        help="check this workflow for merge_group checks_requested (repeatable)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("limit must be positive")
     try:
         report = scan(args.C, args.base, args.head, args.limit, push=args.push,
-                      required=args.require_pr)
+                      required=args.require_pr, queue=args.require_queue)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"Cannot inspect diff: {exc}\n")
     if args.json:
@@ -211,12 +251,16 @@ def main():
                   f"matches={row['matching']} minimum-visible={row['minimum_visible']}")
         for file, status in report.get("required_pr", {}).items():
             print("REQUIRED", ascii(file), status)
+        for file, status in report.get("required_queue", {}).items():
+            print("QUEUE", ascii(file), status)
         for row in report["errors"]:
             print("UNKNOWN", ascii(row["workflow"]), row["error"])
     if report["errors"]:
         return 2
     missed = "no-match" in report.get("required_pr", {}).values()
-    return int(missed or any(row["risk"] for row in report["filters"]))
+    queue_gap = any(value in ("missing", "excluded")
+                    for value in report.get("required_queue", {}).values())
+    return int(missed or queue_gap or any(row["risk"] for row in report["filters"]))
 
 
 if __name__ == "__main__":

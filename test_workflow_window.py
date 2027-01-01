@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from workflow_window import assess, matches, read_filter, scan
+from workflow_window import assess, load_triggers, matches, queue_status, read_filter, scan
 
 
 def parse(value):
@@ -62,6 +62,24 @@ class Rules(unittest.TestCase):
             self.assertIsNone(read_filter(raw, push=True))
             self.assertIsNotNone(read_filter(raw.replace(b"paths:", b"branches: [main], paths:"),
                                              push=True))
+
+    def test_queue_forms(self):
+        for trigger, expected in [
+            ("merge_group", "present"), ("pull_request", "missing"),
+            ("[merge_group, push]", "present"), ("[pull_request]", "missing"),
+            ("{merge_group: null}", "present"), ("{merge_group: {}}", "present"),
+            ("{merge_group: {types: [checks_requested]}}", "present"),
+            ("{merge_group: {types: [other]}}", "excluded"),
+            ("{merge_group: {branches-ignore: [dev]}}", "branch-review"),
+            ("{merge_group: {branches: [main]}}", "branch-review"),
+        ]:
+            self.assertEqual(queue_status(load_triggers(("on: " + trigger).encode())),
+                             expected, trigger)
+
+    def test_queue_malformed(self):
+        for event in ("wrong", {"types": "wrong"}, {"types": [{}]}):
+            with self.assertRaises(ValueError):
+                queue_status({"merge_group": event})
 
     def test_irrelevant(self):
         for value in (b"on: pull_request", b"on: [pull_request, push]",
@@ -137,6 +155,21 @@ class Repository(unittest.TestCase):
         self.assertTrue(row["filters"][0]["risk"])
         self.assertEqual(self.cli("--push").returncode, 2)
         self.assertEqual(self.cli().returncode, 0)
+
+    def test_queue_cli(self):
+        path = ".github/workflows/test.yml"
+        result = self.cli("--require-queue", path, "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["required_queue"], {path: "missing"})
+        self.file.write_text("on: [pull_request, merge_group]\n")
+        self.commit()
+        result = self.cli("--require-queue", path, "--require-pr", path)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"QUEUE", result.stdout)
+        self.assertIn(b"present", result.stdout)
+        self.assertIn(b"unfiltered", result.stdout)
+        self.assertEqual(self.cli("--require-queue", "absent").returncode, 2)
+        self.assertEqual(self.cli("--push", "--require-queue", path).returncode, 2)
 
     def test_required(self):
         self.file.write_text("on: {pull_request: {paths: ['app/**']}}\n")
