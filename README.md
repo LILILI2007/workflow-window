@@ -23,6 +23,30 @@ Both refs must exist locally with enough history to find a unique merge
 base. The second ref defaults to HEAD. Use a complete clone with current
 refs. Uncommitted changes are ignored. No GitHub token is needed.
 
+## Catch required checks that might stay pending
+
+A docs-only PR can skip a required workflow even on a tiny diff.
+[GitHub explains why the check can stay pending](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs).
+Identify the workflows responsible for your required checks, then specify
+their exact repository-relative paths. Repeat the option for multiple files.
+
+```sh
+python workflow_window.py -C /path/to/repo main topic --require-pr .github/workflows/tests.yml
+```
+
+With `paths-ignore: ['docs/**']` and only `docs/guide.md` changed,
+the listed workflow reports `no-match` and exits 1. Without this option,
+zero matches alone are informational. Window risks still count for all
+workflows. An absent file or missing `pull_request` trigger exits 2.
+Use forward slashes and match letter case. This option is incompatible
+with `--push`.
+
+JSON adds a `required_pr` map keyed by workflow path. Values are
+`no-match`, `risk`, `covered` or `unfiltered` (no PR path filter).
+See `errors` for files that could not be evaluated. This checks only
+the path condition. It cannot discover required job names, query
+branch protection or guarantee that a check will report a result.
+
 ## Check a push to an existing branch
 
 Before a fast-forward push, use the previous remote tip as the first ref
@@ -78,8 +102,8 @@ The tool considers every possible ordering without guessing the server's order.
 * **NO MATCH** means the entire local diff has zero qualifying paths.
 * **UNKNOWN** means that workflow could not be evaluated. Review it manually.
 
-Exit 0 means no window risk found, including when there are no path filters.
-Exit 1 means at least one risk. Exit 2 takes priority for errors and unsupported
+Exit 0 means no window risk or required path miss was found.
+Exit 1 indicates a risk or a required workflow with no matches. Exit 2 takes priority for errors and unsupported
 patterns. With `--json`, check `filters` and `errors` for partial results.
 Fatal Git and usage errors go to stderr. Reports include commit IDs and
 workflow filenames in JSON, but omit the individual changed paths.

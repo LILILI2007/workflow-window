@@ -19,7 +19,7 @@ class WorkflowLoader(yaml.BaseLoader):
         return mapping
 
 
-def read_filter(raw, *, push=False):
+def read_filter(raw, *, push=False, required=False):
     try:
         doc = yaml.load(raw.decode("utf-8-sig"), Loader=WorkflowLoader)
     except (UnicodeError, yaml.YAMLError, RecursionError) as exc:
@@ -27,6 +27,15 @@ def read_filter(raw, *, push=False):
     if not isinstance(doc, dict) or "on" not in doc:
         raise ValueError("missing workflow triggers")
     triggers = doc["on"]
+    if required:
+        if isinstance(triggers, str):
+            present = triggers == "pull_request"
+        elif isinstance(triggers, (dict, list)):
+            present = "pull_request" in triggers
+        else:
+            present = False
+        if not present:
+            raise ValueError("required workflow has no pull_request trigger")
     if not isinstance(triggers, dict):
         return None
     trigger = "push" if push else "pull_request"
@@ -97,7 +106,11 @@ def assess(spec, paths, limit):
                 minimum_visible=max(0, count - max(0, len(paths) - limit)))
 
 
-def scan(repo, base, head, limit, *, push=False):
+def scan(repo, base, head, limit, *, push=False, required=()):
+    if required and push:
+        raise ValueError("--require-pr cannot be used with --push")
+    pending = set(required)
+
     def git(*args):
         proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
                               env=dict(os.environ, GIT_NO_LAZY_FETCH="1",
@@ -118,6 +131,8 @@ def scan(repo, base, head, limit, *, push=False):
         raise ValueError("expected one merge base")
     start = bases[0].decode("ascii")
     extra = {}
+    if required:
+        extra["required_pr"] = {}
     if push:
         if start != base:
             raise ValueError("push check requires a fast-forward from the previous branch tip")
@@ -137,15 +152,28 @@ def scan(repo, base, head, limit, *, push=False):
         if not name.endswith((b".yaml", b".yml")):
             continue
         file = name.decode("utf8")
+        watched = file in pending
+        pending.discard(file)
         mode, _, oid = meta.split()
         try:
             if mode not in (b"100644", b"100755"):
                 raise ValueError("expected regular workflow file")
-            spec = read_filter(git("cat-file", "blob", oid.decode("ascii")), push=push)
+            spec = read_filter(git("cat-file", "blob", oid.decode("ascii")),
+                               push=push, required=watched)
+            status = "unfiltered"
             if spec:
-                rows.append(dict(workflow=file, **assess(spec, paths, limit)))
+                row = dict(workflow=file, **assess(spec, paths, limit))
+                rows.append(row)
+                if not row["matching"]:
+                    status = "no-match"
+                else:
+                    status = "risk" if row["risk"] else "covered"
+            if watched:
+                extra["required_pr"][file] = status
         except ValueError as exc:
             errors.append(dict(workflow=file, error=str(exc)))
+    for file in sorted(pending):
+        errors.append(dict(workflow=file, error="required workflow missing at head"))
     return dict(merge_base=start, head=head, changed=len(paths), limit=limit,
                 filters=rows, errors=errors, **extra)
 
@@ -158,12 +186,15 @@ def main():
     parser.add_argument("--limit", type=int, default=3000, help="file window (default 3000)")
     parser.add_argument("--push", action="store_true",
                         help="check a fast-forward push to an existing branch")
+    parser.add_argument("--require-pr", action="append", default=[], metavar="FILE",
+                        help="also fail on zero PR matches for this workflow path (repeatable)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.limit < 1:
         parser.error("limit must be positive")
     try:
-        report = scan(args.C, args.base, args.head, args.limit, push=args.push)
+        report = scan(args.C, args.base, args.head, args.limit, push=args.push,
+                      required=args.require_pr)
     except (OSError, ValueError) as exc:
         parser.exit(2, f"Cannot inspect diff: {exc}\n")
     if args.json:
@@ -178,11 +209,14 @@ def main():
             label = "RISK" if row["risk"] else ("COVERED" if row["matching"] else "NO MATCH")
             print(label, ascii(row["workflow"]), row["filter"],
                   f"matches={row['matching']} minimum-visible={row['minimum_visible']}")
+        for file, status in report.get("required_pr", {}).items():
+            print("REQUIRED", ascii(file), status)
         for row in report["errors"]:
             print("UNKNOWN", ascii(row["workflow"]), row["error"])
     if report["errors"]:
         return 2
-    return int(any(row["risk"] for row in report["filters"]))
+    missed = "no-match" in report.get("required_pr", {}).values()
+    return int(missed or any(row["risk"] for row in report["filters"]))
 
 
 if __name__ == "__main__":

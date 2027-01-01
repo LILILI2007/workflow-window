@@ -138,6 +138,36 @@ class Repository(unittest.TestCase):
         self.assertEqual(self.cli("--push").returncode, 2)
         self.assertEqual(self.cli().returncode, 0)
 
+    def test_required(self):
+        self.file.write_text("on: {pull_request: {paths: ['app/**']}}\n")
+        (self.workflows / "all.yml").write_text("on: [push, pull_request]\n")
+        self.commit()
+        self.assertEqual(self.cli().returncode, 0)
+        a, b = ".github/workflows/test.yml", ".github/workflows/all.yml"
+        result = self.cli("--require-pr", a, "--require-pr", b, "--json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["required_pr"], {a: "no-match", b: "unfiltered"})
+        self.assertFalse(report["filters"][0]["risk"])
+        self.assertEqual(self.cli("--require-pr", b).returncode, 0)
+
+    def test_required_errors(self):
+        self.file.write_text("on: push\n")
+        self.commit()
+        path = ".github/workflows/test.yml"
+        result = self.cli("--require-pr", path, "--require-pr", "missing.yml")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"no pull_request trigger", result.stdout)
+        self.assertIn(b"missing at head", result.stdout)
+        self.assertEqual(self.cli("--push", "--require-pr", path).returncode, 2)
+
+    def test_required_window(self):
+        path = ".github/workflows/test.yml"
+        for limit, expected, code in [(2, "risk", 1), (3, "covered", 0)]:
+            result = self.cli("--require-pr", path, "--limit", str(limit), "--json")
+            self.assertEqual(result.returncode, code)
+            self.assertEqual(json.loads(result.stdout)["required_pr"], {path: expected})
+
     def test_partial(self):
         self.file.write_text("on: {pull_request: {paths: ['*.py']}}\n")
         (self.workflows / "broken.yaml").write_text("on: [PRIVATE")
